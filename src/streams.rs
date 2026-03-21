@@ -37,7 +37,10 @@ pub(crate) struct StreamReaderInner {
     pub(crate) buffer: BytesMut,
     pub(crate) eof: bool,
     pub(crate) exception: Option<String>,
-    pub(crate) waiters: Vec<(WaiterType, Py<PendingFuture>)>,
+    /// Fast path: single waiter (covers 99% of cases - one reader per stream)
+    pub(crate) waiter: Option<(WaiterType, Py<PendingFuture>)>,
+    /// Overflow for rare multi-waiter scenarios
+    pub(crate) extra_waiters: Vec<(WaiterType, Py<PendingFuture>)>,
 }
 
 impl StreamReaderInner {
@@ -74,7 +77,8 @@ impl StreamReader {
                 buffer: BufferPool::acquire(),
                 eof: false,
                 exception: None,
-                waiters: Vec::new(),
+                waiter: None,
+                extra_waiters: Vec::new(),
             }),
             limit: limit.unwrap_or(DEFAULT_LIMIT),
         }
@@ -122,7 +126,6 @@ impl StreamReader {
 
     /// Internal method to wake up waiting futures
     pub(crate) fn _wakeup_waiters(&self, py: Python<'_>) -> PyResult<()> {
-        // Collect satisfied futures to avoid holding the borrow while calling Python code
         let mut ready_waiters = Vec::new();
         let mut error_waiters = Vec::new();
 
@@ -130,51 +133,66 @@ impl StreamReader {
             let mut inner_guard = self.inner.borrow_mut();
             let inner = &mut *inner_guard;
 
-            // Check for exception first
             if let Some(exc_msg) = &inner.exception {
                 // All waiters get error
-                for (_, future) in inner.waiters.drain(..) {
+                if let Some((_, future)) = inner.waiter.take() {
+                    error_waiters.push((future, exc_msg.clone()));
+                }
+                for (_, future) in inner.extra_waiters.drain(..) {
                     error_waiters.push((future, exc_msg.clone()));
                 }
             } else {
-                // Split borrows to allow independent access to buffer and waiters
                 let eof = inner.eof;
                 let buffer = &mut inner.buffer;
-                let waiters = &mut inner.waiters;
 
-                let mut i = 0;
-                while i < waiters.len() {
-                    let should_remove = {
-                        let waiter_type = &waiters[i].0;
-                        match waiter_type {
-                            WaiterType::ReadLine => Self::_try_readuntil_inner(buffer, eof, b"\n"),
-                            WaiterType::ReadUntil(sep) => {
-                                Self::_try_readuntil_inner(buffer, eof, sep)
-                            }
-                            WaiterType::ReadExactly(n) => {
-                                Self::_try_readexactly_inner(buffer, eof, *n)
-                            }
-                        }?
-                    };
+                // Fast path: check single waiter first
+                if let Some((ref waiter_type, _)) = inner.waiter {
+                    let result = match waiter_type {
+                        WaiterType::ReadLine => Self::_try_readuntil_inner(buffer, eof, b"\n"),
+                        WaiterType::ReadUntil(sep) => Self::_try_readuntil_inner(buffer, eof, sep),
+                        WaiterType::ReadExactly(n) => Self::_try_readexactly_inner(buffer, eof, *n),
+                    }?;
 
-                    if let Some(data) = should_remove {
-                        let (_, future) = waiters.remove(i);
+                    if let Some(data) = result {
+                        let (_, future) = inner.waiter.take().unwrap();
                         ready_waiters.push((future, data));
-                    } else {
-                        i += 1;
+                    }
+                }
+
+                // Overflow waiters (rare path)
+                if !inner.extra_waiters.is_empty() {
+                    let mut i = 0;
+                    while i < inner.extra_waiters.len() {
+                        let should_remove = {
+                            let waiter_type = &inner.extra_waiters[i].0;
+                            match waiter_type {
+                                WaiterType::ReadLine => Self::_try_readuntil_inner(buffer, eof, b"\n"),
+                                WaiterType::ReadUntil(sep) => {
+                                    Self::_try_readuntil_inner(buffer, eof, sep)
+                                }
+                                WaiterType::ReadExactly(n) => {
+                                    Self::_try_readexactly_inner(buffer, eof, *n)
+                                }
+                            }?
+                        };
+
+                        if let Some(data) = should_remove {
+                            let (_, future) = inner.extra_waiters.remove(i);
+                            ready_waiters.push((future, data));
+                        } else {
+                            i += 1;
+                        }
                     }
                 }
             }
         }
 
-        // Dispatch results outside lock - use C API for PyBytes to reduce overhead
         for (future, data) in ready_waiters {
             let bytes = unsafe { ffi_utils::bytes_from_slice(py, &data) };
             future.bind(py).borrow().set_result(py, bytes)?;
         }
 
         for (future, msg) in error_waiters {
-            // Correctly create exception object
             let exc = pyo3::exceptions::PyRuntimeError::new_err(msg).into_py_any(py)?;
             future.bind(py).borrow().set_exception(py, exc)?;
         }
@@ -260,16 +278,16 @@ impl StreamReader {
 
     /// Read exactly n bytes (async - returns a future)
     pub fn readexactly(&self, py: Python<'_>, n: usize) -> PyResult<Py<PyAny>> {
-        // Try to get data immediately
         match self._try_readexactly(py, n)? {
             Some(data) => Ok(data),
             None => {
-                // Create a pending future
                 let future = Py::new(py, PendingFuture::new())?;
-                self.inner
-                    .borrow_mut()
-                    .waiters
-                    .push((WaiterType::ReadExactly(n), future.clone_ref(py)));
+                let mut inner = self.inner.borrow_mut();
+                if inner.waiter.is_none() {
+                    inner.waiter = Some((WaiterType::ReadExactly(n), future.clone_ref(py)));
+                } else {
+                    inner.extra_waiters.push((WaiterType::ReadExactly(n), future.clone_ref(py)));
+                }
                 Ok(future.into_any())
             }
         }
@@ -284,16 +302,22 @@ impl StreamReader {
             ));
         }
 
-        // Try to get data immediately
         match self._try_readuntil(py, separator)? {
             Some(data) => Ok(data),
             None => {
-                // Create a pending future
                 let future = Py::new(py, PendingFuture::new())?;
-                self.inner.borrow_mut().waiters.push((
-                    WaiterType::ReadUntil(separator.to_vec()),
-                    future.clone_ref(py),
-                ));
+                let mut inner = self.inner.borrow_mut();
+                if inner.waiter.is_none() {
+                    inner.waiter = Some((
+                        WaiterType::ReadUntil(separator.to_vec()),
+                        future.clone_ref(py),
+                    ));
+                } else {
+                    inner.extra_waiters.push((
+                        WaiterType::ReadUntil(separator.to_vec()),
+                        future.clone_ref(py),
+                    ));
+                }
                 Ok(future.into_any())
             }
         }
@@ -301,16 +325,16 @@ impl StreamReader {
 
     /// Read one line (until \n) - async, returns a future
     pub fn readline(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        // Try to get data immediately
         match self._try_readline(py)? {
             Some(data) => Ok(data),
             None => {
-                // Create a pending future
                 let future = Py::new(py, PendingFuture::new())?;
-                self.inner
-                    .borrow_mut()
-                    .waiters
-                    .push((WaiterType::ReadLine, future.clone_ref(py)));
+                let mut inner = self.inner.borrow_mut();
+                if inner.waiter.is_none() {
+                    inner.waiter = Some((WaiterType::ReadLine, future.clone_ref(py)));
+                } else {
+                    inner.extra_waiters.push((WaiterType::ReadLine, future.clone_ref(py)));
+                }
                 Ok(future.into_any())
             }
         }

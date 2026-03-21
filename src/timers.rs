@@ -1,5 +1,3 @@
-use std::{cmp::Reverse, collections::BinaryHeap};
-
 use slab::Slab;
 
 use crate::constants::{PRECISION_NS, WHEEL_BITS, WHEEL_MASK, WHEEL_SIZE, WHEELS};
@@ -20,6 +18,11 @@ struct SlotEntry {
     slab_key: TimerKey,
 }
 
+// Pre-computed cascade boundary masks for O(1) cascade checks
+const CASCADE_MASK_1: u64 = (WHEEL_SIZE as u64) - 1;
+const CASCADE_MASK_2: u64 = (WHEEL_SIZE as u64 * WHEEL_SIZE as u64) - 1;
+const CASCADE_MASK_3: u64 = (WHEEL_SIZE as u64 * WHEEL_SIZE as u64 * WHEEL_SIZE as u64) - 1;
+
 pub struct Timers {
     /// Wheels storing list of timer slot entries
     wheels: [Vec<Vec<SlotEntry>>; WHEELS],
@@ -33,8 +36,8 @@ pub struct Timers {
     next_id: u64,
     /// Cached minimum expiry for fast next_expiry() calls
     min_expiry_cache: Option<u64>,
-
-    heap: BinaryHeap<Reverse<(u64, TimerKey)>>
+    /// Dirty flag: set when cache may be stale (avoids eager recomputation)
+    min_expiry_dirty: bool,
 }
 
 impl Timers {
@@ -42,7 +45,7 @@ impl Timers {
         let mut wheels = [(); WHEELS].map(|_| Vec::with_capacity(WHEEL_SIZE));
         for w in &mut wheels {
             for _ in 0..WHEEL_SIZE {
-                w.push(Vec::with_capacity(8));
+                w.push(Vec::with_capacity(4));
             }
         }
 
@@ -53,7 +56,7 @@ impl Timers {
             current_ms: 0,
             next_id: 1,
             min_expiry_cache: None,
-            heap: BinaryHeap::with_capacity(1024),
+            min_expiry_dirty: false,
         }
     }
 
@@ -68,7 +71,6 @@ impl Timers {
         let id = self.next_id;
         self.next_id += 1;
 
-        // Pre-allocate slab entry
         let slab_key = self.entries.vacant_key();
         
         let entry = TimerEntry {
@@ -80,22 +82,25 @@ impl Timers {
         self.entries.insert(entry);
         self.id_to_key.insert(id, slab_key);
 
-        // Calculate relative expiry in ms
         let expiry_ms = (expires_at_ns.saturating_sub(start_ns)) / PRECISION_NS;
         self.cascade_timer(id, slab_key, expiry_ms);
         
-        // Update cache if this is earlier
+        // Update cache: only set if this timer is earlier than current min
         match self.min_expiry_cache {
             Some(min) if expires_at_ns < min => self.min_expiry_cache = Some(expires_at_ns),
-            None => self.min_expiry_cache = Some(expires_at_ns),
+            None if !self.min_expiry_dirty => self.min_expiry_cache = Some(expires_at_ns),
+            None => {
+                // Cache was invalidated and needs recompute; this new timer might be the min
+                self.min_expiry_cache = Some(expires_at_ns);
+                self.min_expiry_dirty = false;
+            }
             _ => {}
         }
-        self.heap.push(Reverse((expires_at_ns, slab_key)));
         id
     }
 
+    #[inline(always)]
     fn cascade_timer(&mut self, id: u64, slab_key: TimerKey, expiry_ms: u64) {
-        // Calculate which wheel and slot
         let delta = expiry_ms.saturating_sub(self.current_ms);
         
         let (wheel, slot) = if delta < WHEEL_SIZE as u64 {
@@ -117,31 +122,40 @@ impl Timers {
     pub fn cancel(&mut self, id: u64) -> bool {
         if let Some(slab_key) = self.id_to_key.remove(&id) {
             if self.entries.contains(slab_key) {
+                let was_min = match self.min_expiry_cache {
+                    Some(min) => self.entries[slab_key].expires_at <= min,
+                    None => true,
+                };
                 self.entries.remove(slab_key);
-                self.min_expiry_cache = None;
+                if was_min {
+                    self.min_expiry_dirty = true;
+                    self.min_expiry_cache = None;
+                }
                 return true;
             }
         }
-        self.min_expiry_cache = None; // Invalidate, recompute lazy
         false
     }
 
     pub fn next_expiry(&mut self) -> Option<u64> {
-        if self.min_expiry_cache.is_none() {
+        if self.min_expiry_dirty || self.min_expiry_cache.is_none() {
             self.recompute_min_expiry();
         }
         self.min_expiry_cache
     }
 
+    /// Scan active entries in slab to find minimum expiry (no heap needed)
     fn recompute_min_expiry(&mut self) {
-        while let Some(Reverse((exp, key))) = self.heap.peek() {
-            if self.entries.contains(*key) && *exp == self.entries[*key].expires_at {
-                self.min_expiry_cache = Some(*exp);
-                return;
+        let mut min: Option<u64> = None;
+        for (_key, entry) in &self.entries {
+            match min {
+                Some(m) if entry.expires_at < m => min = Some(entry.expires_at),
+                None => min = Some(entry.expires_at),
+                _ => {}
             }
-            self.heap.pop(); // Clean stale
         }
-        self.min_expiry_cache = None;
+        self.min_expiry_cache = min;
+        self.min_expiry_dirty = false;
     }
 
     /// Pop all expired timers up to current_ns
@@ -156,7 +170,6 @@ impl Timers {
         while self.current_ms <= target_ms {
             let slot = (self.current_ms & WHEEL_MASK as u64) as usize;
 
-            // Collect expired timers from wheel 0
             for slot_entry in std::mem::take(&mut self.wheels[0][slot]) {
                 if let Some(entry) = self.entries.try_remove(slot_entry.slab_key) {
                     self.id_to_key.remove(&slot_entry.id);
@@ -166,26 +179,27 @@ impl Timers {
 
             self.current_ms += 1;
 
-            // Cascade higher wheels when appropriate
-            if self.current_ms % WHEEL_SIZE as u64 == 0 {
+            // Use bitwise AND for O(1) cascade checks instead of modulo
+            if (self.current_ms & CASCADE_MASK_1) == 0 {
                 self.cascade_down(1, start_ns);
             }
-            if self.current_ms % (WHEEL_SIZE as u64 * WHEEL_SIZE as u64) == 0 {
+            if (self.current_ms & CASCADE_MASK_2) == 0 {
                 self.cascade_down(2, start_ns);
             }
-            if self.current_ms % (WHEEL_SIZE as u64 * WHEEL_SIZE as u64 * WHEEL_SIZE as u64) == 0 {
+            if (self.current_ms & CASCADE_MASK_3) == 0 {
                 self.cascade_down(3, start_ns);
             }
         }
 
-        // Invalidate cache if any timers expired
         if !expired.is_empty() {
+            self.min_expiry_dirty = true;
             self.min_expiry_cache = None;
         }
 
         expired
     }
 
+    #[inline(always)]
     fn cascade_down(&mut self, wheel: u32, start_ns: u64) {
         let slot = ((self.current_ms >> (wheel * WHEEL_BITS)) & WHEEL_MASK as u64) as usize;
         
@@ -194,6 +208,7 @@ impl Timers {
         }
     }
 
+    #[inline(always)]
     fn re_cascade(&mut self, id: u64, slab_key: TimerKey, start_ns: u64) {
         if let Some(entry) = self.entries.get(slab_key) {
             let expiry_ms = (entry.expires_at.saturating_sub(start_ns)) / PRECISION_NS;
