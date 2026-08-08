@@ -18,7 +18,7 @@ mimalloc = { version = "0.1.48", optional = true }
 thiserror = "2.0.17"
 parking_lot = "0.12"
 socket2 = "0.6.1"
-tokio = { version = "1.49.0", features = ["rt", "rt-multi-thread"] }
+tokio = { version = "1.49.0", features = ["rt", "rt-multi-thread", "time", "net", "sync"] }
 libc = "0.2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "std"] }
 rustls-pemfile = "2.0"
