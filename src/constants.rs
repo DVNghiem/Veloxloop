@@ -17,7 +17,7 @@ pub const PRECISION_NS: u64 = 1_000_000; // 1ms - keep for timer precision
 
 pub const STACK_BUF_SIZE: usize = 65536;
 
-pub const POLLER_BATCH_THRESHOLD: usize = 32; // Batch size for processing callbacks poller events
+pub const POLLER_BATCH_THRESHOLD: usize = 64; // Batch size for processing callbacks poller events
 
 pub const RECV_BUF_SIZE: usize = 262144; // 256KB — matches uvloop, reads 100KB in one syscall
 

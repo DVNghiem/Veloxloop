@@ -87,9 +87,13 @@ struct PendingPoll {
 }
 
 #[cfg(target_os = "linux")]
-const SQ_SIZE: u32 = 256;
+const SQ_SIZE: u32 = 512;
 #[cfg(target_os = "linux")]
-const CQ_SIZE: u32 = 512;
+const CQ_SIZE: u32 = 1024;
+
+/// Sentinel token for eventfd - never changes, avoids token counter churn
+#[cfg(target_os = "linux")]
+const EVENTFD_SENTINEL_TOKEN: u64 = u64::MAX;
 
 /// Thread-safe waker for the event loop
 #[derive(Clone)]
@@ -126,13 +130,11 @@ pub struct LoopPoller {
     pending_polls: FxHashMap<u64, PendingPoll>,
     /// Eventfd for waking up the ring
     eventfd: RawFd,
-    /// Token for eventfd poll
-    eventfd_token: u64,
     /// Probe for checking supported operations (kept for future op support checks)
     #[allow(dead_code)]
     probe: Probe,
     pending_submissions: AtomicUsize,
-    last_submit_time: parking_lot::Mutex<std::time::Instant>,
+    last_submit_time: std::time::Instant,
 }
 
 #[cfg(target_os = "linux")]
@@ -143,13 +145,11 @@ impl LoopPoller {
             .build(SQ_SIZE)
             .map_err(crate::utils::VeloxError::Io)?;
 
-        // Probe for supported operations
         let mut probe = Probe::new();
         ring.submitter()
             .register_probe(&mut probe)
             .map_err(crate::utils::VeloxError::Io)?;
 
-        // Create eventfd for waking
         let eventfd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
         if eventfd < 0 {
             return Err(std::io::Error::last_os_error().into());
@@ -161,15 +161,13 @@ impl LoopPoller {
             fd_tokens: FxHashMap::with_capacity_and_hasher(256, Default::default()),
             pending_polls: FxHashMap::with_capacity_and_hasher(256, Default::default()),
             eventfd,
-            eventfd_token: 0,
             probe,
             pending_submissions: AtomicUsize::new(0),
-            last_submit_time: parking_lot::Mutex::new(std::time::Instant::now()),
+            last_submit_time: std::time::Instant::now(),
         };
 
-        // Register eventfd for notifications
-        poller.eventfd_token = poller.next_token();
-        poller.submit_poll_add(eventfd, true, false, poller.eventfd_token)?;
+        // Register eventfd with fixed sentinel token
+        poller.submit_poll_add(eventfd, true, false, EVENTFD_SENTINEL_TOKEN)?;
         poller.flush_submissions()?;
 
         Ok(poller)
@@ -319,12 +317,8 @@ impl LoopPoller {
         &mut self,
         timeout: Option<std::time::Duration>,
     ) -> crate::utils::VeloxResult<Vec<PlatformEvent>> {
-        let should_flush = {
-            let last_submit = *self.last_submit_time.lock();
-            last_submit.elapsed() > Duration::from_micros(100) // 100µs batching window
-        };
-        
-        if should_flush {
+        // Flush pending submissions if stale
+        if self.last_submit_time.elapsed() > Duration::from_micros(100) {
             self.flush_submissions()?;
         }
 
@@ -343,7 +337,7 @@ impl LoopPoller {
         let want = if timeout == Some(Duration::ZERO) { 0 } else { 1 };
         let _ = self.ring.submit_and_wait(want);
 
-        // Collect completions first to avoid borrow issues
+        // Collect completions
         let completions: Vec<(u64, i32)> = {
             let cq = self.ring.completion();
             cq.map(|cqe| (cqe.user_data(), cqe.result())).collect()
@@ -352,16 +346,13 @@ impl LoopPoller {
         let mut events = Vec::with_capacity(completions.len());
         let mut need_rearm_eventfd = false;
         
-        // Process collected completions
         for (token, result) in completions {
-            // Skip timeout completions and cancellation completions
             if token == 0 {
                 continue;
             }
 
-            // Handle eventfd wakeup
-            if token == self.eventfd_token {
-                // Drain the eventfd
+            // Handle eventfd wakeup with fixed sentinel token
+            if token == EVENTFD_SENTINEL_TOKEN {
                 let mut buf: u64 = 0;
                 unsafe {
                     let _ = libc::read(self.eventfd, &mut buf as *mut _ as *mut _, 8);
@@ -370,7 +361,6 @@ impl LoopPoller {
                 continue;
             }
 
-            // Get the pending poll info
             if let Some(pending) = self.pending_polls.remove(&token) {
                 if result >= 0 {
                     let poll_events = result as u32;
@@ -382,12 +372,10 @@ impl LoopPoller {
                         error: (poll_events & libc::POLLERR as u32) != 0,
                     });
 
-                    // Remove the fd -> token mapping since poll completed
                     self.fd_tokens.remove(&pending.fd);
                 } else if result == -libc::ECANCELED {
                     // Poll was cancelled, ignore
                 } else {
-                    // Error on the FD
                     events.push(PlatformEvent {
                         fd: pending.fd,
                         readable: false,
@@ -399,10 +387,9 @@ impl LoopPoller {
             }
         }
 
-        // Re-arm eventfd poll after processing completions
+        // Re-arm eventfd with same sentinel token (no counter increment needed)
         if need_rearm_eventfd {
-            self.eventfd_token = self.next_token();
-            let _ = self.submit_poll_add(self.eventfd, true, false, self.eventfd_token);
+            let _ = self.submit_poll_add(self.eventfd, true, false, EVENTFD_SENTINEL_TOKEN);
         }
 
         Ok(events)
@@ -455,7 +442,7 @@ impl LoopPoller {
         if self.pending_submissions.load(Ordering::Relaxed) > 0 {
             self.ring.submit()?;
             self.pending_submissions.store(0, Ordering::Relaxed);
-            *self.last_submit_time.lock() = std::time::Instant::now();
+            self.last_submit_time = std::time::Instant::now();
         }
         Ok(())
     }
