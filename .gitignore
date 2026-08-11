@@ -181,3 +181,4 @@ test_app_2.py
 .codspeed
 .idea
 tests/ssl_certs/*
+.codebase-memory

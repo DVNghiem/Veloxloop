@@ -33,6 +33,41 @@ VeloxLoop will be distributed as pre-built wheels via PyPI. Future releases will
 pip install veloxloop
 ```
 
+## VeloxRT
+
+VeloxRT is the synchronous Tokio-backed runtime layer. It exposes task,
+channel, synchronization, timer, and cancellation primitives without
+requiring `async`/`await` in application code.
+
+```python
+import veloxloop as velox
+from veloxloop.channels import mpsc
+
+sender, receiver = mpsc.channel(8)
+
+@velox.task
+def producer():
+    sender.send("ready")
+
+producer().join()
+assert receiver.recv() == "ready"
+
+for tick in velox.interval(1.0):
+    print(tick)
+    if tick == 2:
+        break
+```
+
+The runtime API is organized by responsibility: `runtime.py` contains task
+operations, `timers.py` contains intervals, `cancellation.py` contains token
+helpers, `channels/` contains channel adapters, and `sync.py` exports Tokio
+synchronization primitives. Cancellation is cooperative: tasks must reach a
+runtime checkpoint such as `velox.sleep()` or explicitly inspect their token.
+
+Available channel factories include bounded `mpsc.channel(capacity)`,
+`mpsc.unbounded_channel()`, `oneshot.channel()`, `broadcast.channel(capacity)`,
+and `watch.channel(initial)`.
+
 ## Implemented Features
 
 VeloxLoop currently supports the following asyncio features:

@@ -17,6 +17,7 @@ mod ffi_utils;
 mod handles;
 mod policy;
 mod poller;
+mod runtime;
 mod socket;
 mod streams;
 mod timers;
@@ -53,5 +54,6 @@ fn _veloxloop(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<StreamServer>()?;
     m.add_class::<StreamTransport>()?;
     m.add_class::<SocketOptions>()?;
+    runtime::register(m)?;
     Ok(())
 }
