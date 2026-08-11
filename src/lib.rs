@@ -7,12 +7,12 @@ use tikv_jemallocator::Jemalloc;
 #[global_allocator]
 static GLOBAL: Jemalloc = Jemalloc;
 
-mod buffer_pool;
+pub mod buffer_pool;
 mod callbacks;
 mod concurrent;
 mod constants;
 mod event_loop;
-mod executor;
+pub mod executor;
 mod ffi_utils;
 mod handles;
 mod policy;

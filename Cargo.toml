@@ -10,7 +10,7 @@ keywords = ["asyncio", "event-loop", "rust", "pyo3", "async"]
 
 [lib]
 name = "_veloxloop"
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 pyo3 = { version = "0.28.1", features = [] }
@@ -57,6 +57,17 @@ pyo3-build-config = "0.28.1"
 [features]
 default = []
 mimalloc = ["dep:mimalloc"]
+
+[dev-dependencies]
+criterion = { version = "0.5", features = ["html_reports"] }
+
+[[bench]]
+name = "buffer_pool_bench"
+harness = false
+
+[[bench]]
+name = "executor_bench"
+harness = false
 
 [profile.release]
 codegen-units = 1

@@ -34,19 +34,26 @@ struct WorkerState {
     worker: Worker<Task>,
     /// Global injector queue
     injector: Arc<Injector<Task>>,
-    /// Stealers from other workers
-    stealers: Vec<Stealer<Task>>,
+    /// Stealers from other workers (Arc-shared to avoid per-worker cloning)
+    stealers: Arc<Vec<Stealer<Task>>>,
     /// Shutdown flag
     shutdown: Arc<AtomicBool>,
     /// Worker index for load balancing
     index: usize,
     /// Parker for efficient sleeping
     parker: Parker,
+    /// Current backoff timeout in microseconds (exponential backoff)
+    backoff_us: u64,
 }
 
 impl WorkerState {
     /// Find and execute tasks using work-stealing
-    fn run(&self) {
+    fn run(&mut self) {
+        // Exponential backoff constants
+        const MIN_BACKOFF_US: u64 = 1;
+        const MAX_BACKOFF_US: u64 = 128;
+        const BACKOFF_MULTIPLIER: u64 = 2;
+
         loop {
             // Check shutdown
             if self.shutdown.load(Ordering::Relaxed) {
@@ -55,12 +62,14 @@ impl WorkerState {
 
             // Try to get a task from local queue first (cache-friendly)
             if let Some(task) = self.worker.pop() {
+                self.backoff_us = MIN_BACKOFF_US; // Reset backoff on successful pop
                 task();
                 continue;
             }
 
             // Try to steal from global injector
             if let crossbeam_deque::Steal::Success(task) = self.injector.steal() {
+                self.backoff_us = MIN_BACKOFF_US; // Reset backoff on successful steal
                 task();
                 continue;
             }
@@ -71,10 +80,19 @@ impl WorkerState {
                 if i == self.index {
                     continue; // Don't steal from ourselves
                 }
-                
+
                 // Steal half of the victim's tasks for better load balancing
                 if let crossbeam_deque::Steal::Success(task) = stealer.steal_batch_and_pop(&self.worker) {
+                    self.backoff_us = MIN_BACKOFF_US; // Reset backoff on successful steal
+                    
+                    // Execute the task returned by steal_batch_and_pop
                     task();
+                    
+                    // Execute ALL remaining stolen tasks that were pushed to our queue
+                    while let Some(stolen_task) = self.worker.pop() {
+                        stolen_task();
+                    }
+                    
                     found_task = true;
                     break;
                 }
@@ -84,8 +102,11 @@ impl WorkerState {
                 continue;
             }
 
-            // No work available, park the thread briefly
-            self.parker.park_timeout(std::time::Duration::from_micros(100));
+            // No work available, park with exponential backoff
+            self.parker.park_timeout(std::time::Duration::from_micros(self.backoff_us));
+
+            // Exponential backoff: double the timeout for next iteration
+            self.backoff_us = (self.backoff_us * BACKOFF_MULTIPLIER).min(MAX_BACKOFF_US);
         }
     }
 }
@@ -125,22 +146,25 @@ impl WorkStealingExecutor {
             .map(|_| Worker::new_fifo())
             .collect();
 
-        // Create stealers for each worker
-        let stealers: Vec<Stealer<Task>> = workers_queues
-            .iter()
-            .map(|w| w.stealer())
-            .collect();
+        // Create stealers for each worker (Arc-shared to avoid per-worker cloning)
+        let stealers: Arc<Vec<Stealer<Task>>> = Arc::new(
+            workers_queues
+                .iter()
+                .map(|w| w.stealer())
+                .collect()
+        );
 
         // Spawn worker threads
         let mut workers = Vec::with_capacity(num_workers);
         for (index, worker) in workers_queues.into_iter().enumerate() {
-            let state = WorkerState {
+let mut state = WorkerState {
                 worker,
                 injector: Arc::clone(&injector),
                 stealers: stealers.clone(),
                 shutdown: Arc::clone(&shutdown),
                 index,
                 parker: Parker::new(),
+                backoff_us: 1, // Start with 1µs backoff
             };
 
             let handle = thread::Builder::new()
@@ -173,7 +197,14 @@ impl WorkStealingExecutor {
         self.active_tasks.fetch_add(1, Ordering::Relaxed);
         let active = Arc::clone(&self.active_tasks);
         let task = Box::new(move || {
-            f();
+            // Catch panics to ensure active_tasks is always decremented
+            let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                f()
+            }));
+            if panic_result.is_err() {
+                eprintln!("Task panicked");
+            }
+            // Always decrement, even if the task panicked
             active.fetch_sub(1, Ordering::Relaxed);
         });
         self.injector.push(task);

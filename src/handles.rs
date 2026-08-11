@@ -93,10 +93,6 @@ impl IoHandles {
         }
     }
 
-    #[inline]
-    pub fn get_state_owned(&self, fd: RawFd) -> Option<(Option<Handle>, Option<Handle>)> {
-        self.map.get(&fd).map(|pair| (pair.0.clone(), pair.1.clone()))
-    }
 
     #[inline]
     pub fn add_reader(&mut self, fd: RawFd, callback: IoCallback) {
@@ -169,12 +165,17 @@ impl IoHandles {
     }
 
     #[inline]
-    pub fn get_reader(&self, fd: RawFd) -> Option<Handle> {
-        self.map.get(&fd).and_then(|v| v.0.clone())
+    pub fn get_reader(&self, fd: RawFd) -> Option<dashmap::mapref::one::Ref<'_, i32, (Option<Handle>, Option<Handle>)>> {
+        self.map.get(&fd)
     }
 
     #[inline]
-    pub fn get_writer(&self, fd: RawFd) -> Option<Handle> {
-        self.map.get(&fd).and_then(|v| v.1.clone())
+    pub fn get_writer(&self, fd: RawFd) -> Option<dashmap::mapref::one::Ref<'_, i32, (Option<Handle>, Option<Handle>)>> {
+        self.map.get(&fd)
+    }
+
+    #[inline]
+    pub fn get_state_ref(&self, fd: RawFd) -> Option<dashmap::mapref::one::Ref<'_, i32, (Option<Handle>, Option<Handle>)>> {
+        self.map.get(&fd)
     }
 }

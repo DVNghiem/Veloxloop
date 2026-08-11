@@ -18,7 +18,9 @@ use std::os::fd::RawFd;
 use std::net::SocketAddr;
 
 #[cfg(target_os = "linux")]
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::cell::Cell;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(target_os = "linux")]
 use io_uring::{opcode, types, IoUring, Probe};
@@ -133,7 +135,7 @@ pub struct LoopPoller {
     /// Probe for checking supported operations (kept for future op support checks)
     #[allow(dead_code)]
     probe: Probe,
-    pending_submissions: AtomicUsize,
+    pending_submissions: Cell<usize>,
     last_submit_time: std::time::Instant,
 }
 
@@ -162,7 +164,7 @@ impl LoopPoller {
             pending_polls: FxHashMap::with_capacity_and_hasher(256, Default::default()),
             eventfd,
             probe,
-            pending_submissions: AtomicUsize::new(0),
+            pending_submissions: Cell::new(0),
             last_submit_time: std::time::Instant::now(),
         };
 
@@ -222,7 +224,7 @@ impl LoopPoller {
             },
         );
 
-        if self.pending_submissions.load(Ordering::Relaxed) >= POLLER_BATCH_THRESHOLD {
+        if self.pending_submissions.get() >= POLLER_BATCH_THRESHOLD {
             self.flush_submissions()?;
         }
         
@@ -430,8 +432,8 @@ impl LoopPoller {
             },
         );
 
-        self.pending_submissions.fetch_add(1, Ordering::Relaxed);
-        if self.pending_submissions.load(Ordering::Relaxed) >= POLLER_BATCH_THRESHOLD {
+        self.pending_submissions.set(self.pending_submissions.get() + 1);
+        if self.pending_submissions.get() >= POLLER_BATCH_THRESHOLD {
             self.flush_submissions()?;
         }
         Ok(IoToken(token))
@@ -439,9 +441,9 @@ impl LoopPoller {
 
     #[inline]
     fn flush_submissions(&mut self) -> io::Result<()> {
-        if self.pending_submissions.load(Ordering::Relaxed) > 0 {
+        if self.pending_submissions.get() > 0 {
             self.ring.submit()?;
-            self.pending_submissions.store(0, Ordering::Relaxed);
+            self.pending_submissions.set(0);
             self.last_submit_time = std::time::Instant::now();
         }
         Ok(())
@@ -556,6 +558,8 @@ impl LoopPoller {
     /// Submit an async accept operation via io-uring
     #[inline]
     pub fn submit_accept(&mut self, fd: RawFd) -> crate::utils::VeloxResult<IoToken> {
+        use crate::constants::POLLER_BATCH_THRESHOLD;
+
         let token = self.next_token();
 
         let accept_e = opcode::Accept::new(types::Fd(fd), std::ptr::null_mut(), std::ptr::null_mut())
@@ -578,7 +582,10 @@ impl LoopPoller {
             },
         );
 
-        let _ = self.ring.submit();
+        self.pending_submissions.set(self.pending_submissions.get() + 1);
+        if self.pending_submissions.get() >= POLLER_BATCH_THRESHOLD {
+            self.flush_submissions()?;
+        }
         Ok(IoToken(token))
     }
 
@@ -589,6 +596,8 @@ impl LoopPoller {
         fd: RawFd,
         addr: SocketAddr,
     ) -> crate::utils::VeloxResult<IoToken> {
+        use crate::constants::POLLER_BATCH_THRESHOLD;
+
         let token = self.next_token();
         let sock_addr: socket2::SockAddr = addr.into();
 
@@ -616,13 +625,18 @@ impl LoopPoller {
             },
         );
 
-        let _ = self.ring.submit();
+        self.pending_submissions.set(self.pending_submissions.get() + 1);
+        if self.pending_submissions.get() >= POLLER_BATCH_THRESHOLD {
+            self.flush_submissions()?;
+        }
         Ok(IoToken(token))
     }
 
     /// Submit an async close operation via io-uring
     #[inline]
     pub fn submit_close(&mut self, fd: RawFd) -> crate::utils::VeloxResult<IoToken> {
+        use crate::constants::POLLER_BATCH_THRESHOLD;
+
         let token = self.next_token();
 
         let close_e = opcode::Close::new(types::Fd(fd))
@@ -636,7 +650,10 @@ impl LoopPoller {
                 .map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "SQ full"))?;
         }
 
-        let _ = self.ring.submit();
+        self.pending_submissions.set(self.pending_submissions.get() + 1);
+        if self.pending_submissions.get() >= POLLER_BATCH_THRESHOLD {
+            self.flush_submissions()?;
+        }
         Ok(IoToken(token))
     }
 

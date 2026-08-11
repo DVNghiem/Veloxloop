@@ -112,16 +112,19 @@ impl VeloxLoop {
                 return Ok(());
             }
 
-            let (r_cb, w_cb) = {
-                let handles = self.handles.borrow();
-                (handles.get_reader(fd), handles.get_writer(fd))
-            };
-            if let Some(cb) = r_cb {
-                cb.execute(py)?;
-            }
-            if let Some(cb) = w_cb {
-                cb.execute(py)?;
-            }
+              {
+                  let handles = self.handles.borrow();
+                  if let Some(guard) = handles.get_reader(fd) {
+                      if let Some(cb) = guard.0.as_ref() {
+                          cb.execute(py)?;
+                      }
+                  }
+                  if let Some(guard) = handles.get_writer(fd) {
+                      if let Some(cb) = guard.1.as_ref() {
+                          cb.execute(py)?;
+                      }
+                  }
+              }
 
             let (still_has_reader, still_has_writer) = {
                 let handles = self.handles.borrow();
@@ -166,20 +169,22 @@ impl VeloxLoop {
                     continue;
                 }
 
-                if let Some((r_handle, w_handle)) = handles.get_state_owned(fd) {
-                    let has_reader = r_handle.is_some();
-                    let has_writer = w_handle.is_some();
+                  if let Some(guard) = handles.get_state_ref(fd) {
+                      let r_handle = &guard.0;
+                      let w_handle = &guard.1;
+                      let has_reader = r_handle.is_some();
+                      let has_writer = w_handle.is_some();
 
-                    let reader_cb = if event.readable {
-                        r_handle.filter(|h| !h.cancelled)
-                    } else {
-                        None
-                    };
-                    let writer_cb = if event.writable {
-                        w_handle.filter(|h| !h.cancelled)
-                    } else {
-                        None
-                    };
+                      let reader_cb = if event.readable {
+                          r_handle.as_ref().filter(|h| !h.cancelled).cloned()
+                      } else {
+                          None
+                      };
+                      let writer_cb = if event.writable {
+                          w_handle.as_ref().filter(|h| !h.cancelled).cloned()
+                      } else {
+                          None
+                      };
 
                     pending.push((
                         fd,
